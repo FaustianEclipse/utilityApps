@@ -1,73 +1,100 @@
 import Cocoa
-import QuickLookUI
+import PDFKit
 
-class PreviewItem: NSObject, QLPreviewItem {
-    private var url: URL
-    private var title: String
+class PageMemory {
+    private static let defaults = UserDefaults.standard
+    private static let prefix = "pdf_page_"
     
-    convenience init(path: String) {
-        let url = URL(fileURLWithPath: path)
-        let title = url.lastPathComponent
-        self.init(url: url, title: title)
+    static func save(path: String, page: Int) {
+        let key = prefix + path
+        defaults.set(page, forKey: key)
+        defaults.synchronize()
+        print("Saved page \(page) for: \(path)")
     }
     
-    convenience init(path: String, title: String) {
-        let url = URL(fileURLWithPath: path)
-        self.init(url: url, title: title)
-    }
-    
-    init(url: URL, title: String) {
-        self.url = url
-        self.title = title
-    }
-    
-    var previewItemURL: URL! {
-        return url
-    }
-    
-    var previewItemTitle: String! {
-        return title
-    }
-    
-    // Add method to update URL (forces refresh)
-    func touch() {
-        // Trigger KVO notification by reassigning
-        let tempUrl = self.url
-        self.url = tempUrl
+    static func load(path: String) -> Int? {
+        let key = prefix + path
+        let page = defaults.integer(forKey: key)
+        return page > 0 ? page : nil
     }
 }
 
-class Preview: NSObject, QLPreviewPanelDelegate, QLPreviewPanelDataSource {
-    private let panel: QLPreviewPanel = QLPreviewPanel.shared()
-    private var item: PreviewItem
+class PDFPreviewWindow: NSWindow {
+    private let pdfView: PDFView
+    private let filePath: String
     private var fileMonitor: DispatchSourceFileSystemObject?
     private var fileDescriptor: Int32 = -1
     
-    init(item: PreviewItem) {
-        self.item = item
-    }
-    
-    func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int {
-        return 1
-    }
-    
-    func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> QLPreviewItem! {
-        return item
-    }
-    
-    func show() {
-        panel.currentPreviewItemIndex = 0
-        panel.dataSource = self
-        panel.delegate = self
-        panel.updateController()
-        panel.makeKeyAndOrderFront(nil)
+    init(url: URL, title: String?) {
+        self.filePath = url.path
+        self.pdfView = PDFView()
         
-        // Start monitoring the file
-        startMonitoring()
+        // Create window
+        let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 800, height: 600)
+        let windowFrame = NSRect(
+            x: screenFrame.midX - 400,
+            y: screenFrame.midY - 300,
+            width: 800,
+            height: 600
+        )
+        
+        super.init(
+            contentRect: windowFrame,
+            styleMask: [.titled, .closable, .resizable, .miniaturizable],
+            backing: .buffered,
+            defer: false
+        )
+        
+        self.title = title ?? url.lastPathComponent
+        self.isReleasedWhenClosed = false
+        self.level = .floating
+        
+        // Configure PDF view
+        pdfView.frame = self.contentView!.bounds
+        pdfView.autoresizingMask = [.width, .height]
+        pdfView.autoScales = true
+        pdfView.displayMode = .singlePageContinuous
+        pdfView.displayDirection = .vertical
+        
+        // Load PDF
+        if let document = PDFDocument(url: url) {
+            pdfView.document = document
+            
+            // Restore last page
+            if let savedPage = PageMemory.load(path: filePath) {
+                if savedPage < document.pageCount {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+                        if let page = document.page(at: savedPage) {
+                            self?.pdfView.go(to: page)
+                            print("Restored to page \(savedPage + 1) of \(document.pageCount)")
+                        }
+                    }
+                }
+            }
+        }
+        
+        self.contentView?.addSubview(pdfView)
+        
+        // Start monitoring file changes
+        startMonitoring(url: url)
     }
     
-    private func startMonitoring() {
-        guard let url = item.previewItemURL else { return }
+    override func close() {
+        // Save current page before closing
+        if let document = pdfView.document,
+           let currentPage = pdfView.currentPage {
+            let pageIndex = document.index(for: currentPage)
+            PageMemory.save(path: filePath, page: pageIndex)
+            print("Closing on page \(pageIndex + 1) of \(document.pageCount)")
+        }
+        
+        // Clean up file monitor
+        fileMonitor?.cancel()
+        
+        super.close()
+    }
+    
+    private func startMonitoring(url: URL) {
         let path = url.path
         
         // Open file descriptor
@@ -80,34 +107,47 @@ class Preview: NSObject, QLPreviewPanelDelegate, QLPreviewPanelDataSource {
         // Create dispatch source for file system events
         fileMonitor = DispatchSource.makeFileSystemObjectSource(
             fileDescriptor: fileDescriptor,
-            eventMask: [.write, .extend, .delete, .rename],
+            eventMask: [.write, .extend],
             queue: DispatchQueue.main
         )
         
         fileMonitor?.setEventHandler { [weak self] in
-            self?.handleFileChange()
+            self?.handleFileChange(url: url)
         }
         
         fileMonitor?.setCancelHandler { [weak self] in
             if let fd = self?.fileDescriptor, fd >= 0 {
-                close(fd)
+                Darwin.close(fd)
             }
         }
         
         fileMonitor?.resume()
     }
     
-    private func handleFileChange() {
+    private func handleFileChange(url: URL) {
         // Small delay to ensure file write is complete
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
             guard let self = self else { return }
             
-            // Force refresh by refreshing the current item
-            self.panel.reloadData()
-            self.panel.refreshCurrentPreviewItem()
+            // Save current page before reload
+            var savedPageIndex = 0
+            if let document = self.pdfView.document,
+               let currentPage = self.pdfView.currentPage {
+                savedPageIndex = document.index(for: currentPage)
+            }
             
-            // Alternative approach: update the controller
-            self.panel.updateController()
+            // Reload document
+            if let newDocument = PDFDocument(url: url) {
+                self.pdfView.document = newDocument
+                
+                // Restore to same page
+                if savedPageIndex < newDocument.pageCount,
+                   let page = newDocument.page(at: savedPageIndex) {
+                    self.pdfView.go(to: page)
+                }
+                
+                print("File reloaded")
+            }
         }
     }
     
@@ -118,6 +158,7 @@ class Preview: NSObject, QLPreviewPanelDelegate, QLPreviewPanelDataSource {
 
 class AppDelegate: NSObject, NSApplicationDelegate {
     private var args: Args
+    private var previewWindow: PDFPreviewWindow?
     
     init(_ args: Args) {
         self.args = args
@@ -126,26 +167,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         NSApp.activate(ignoringOtherApps: true)
-        view(args)
+        showPreview(args)
     }
     
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         return true
     }
     
-    func view(_ args: Args) {
-        let item = PreviewItem.from(args: args)
-        let preview = Preview(item: item)
-        preview.show()
-    }
-}
-
-extension PreviewItem {
-    static func from(args: Args) -> PreviewItem {
-        guard let title = args.title else {
-            return PreviewItem(path: args.path)
-        }
-        return PreviewItem(path: args.path, title: title)
+    func showPreview(_ args: Args) {
+        let url = URL(fileURLWithPath: args.path)
+        previewWindow = PDFPreviewWindow(url: url, title: args.title)
+        previewWindow?.makeKeyAndOrderFront(nil)
     }
 }
 
@@ -155,7 +187,7 @@ enum ArgumentsError: Error {
 }
 
 class Args {
-    static let usage: String = "Usage: ql [--title <title>] <path>"
+    static let usage: String = "Usage: pdfview [--title <title>] <path>"
     var path: String
     var title: String?
     
