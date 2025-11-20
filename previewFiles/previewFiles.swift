@@ -1,5 +1,6 @@
 import Cocoa
 import QuickLookUI
+import PDFKit
 
 class PreviewItem: NSObject, QLPreviewItem {
     private var url: URL
@@ -62,6 +63,16 @@ class Preview: NSObject, QLPreviewPanelDelegate, QLPreviewPanelDataSource {
         panel.updateController()
         panel.makeKeyAndOrderFront(nil)
         
+        let defaults = UserDefaults.standard
+        if let lastFile = defaults.string(forKey: "lastFile"), lastFile == item.previewItemURL.path {
+            let lastPage = defaults.integer(forKey: "lastPage")
+            print("Restoring page for file: \(lastFile) to page: \(lastPage)")
+            if lastPage > 0 {
+                // Restore page
+                setCurrentPage(page: lastPage)
+            }
+        }
+        
         // Start monitoring the file
         startMonitoring()
     }
@@ -109,6 +120,64 @@ class Preview: NSObject, QLPreviewPanelDelegate, QLPreviewPanelDataSource {
             // Alternative approach: update the controller
             self.panel.updateController()
         }
+    }
+    
+    func previewPanelWillClose(_ panel: QLPreviewPanel!) {
+        print("Preview panel will close")
+        saveCurrentPage()
+    }
+    
+    private func saveCurrentPage() {
+        let page = getCurrentPage()
+        print("Saving page for file: \(item.previewItemURL.path) page: \(page)")
+        let defaults = UserDefaults.standard
+        defaults.set(item.previewItemURL.path, forKey: "lastFile")
+        defaults.set(page, forKey: "lastPage")
+    }
+    
+    private func getCurrentPage() -> Int {
+        if let contentView = panel.contentView {
+            if let pdfView = findPdfView(in: contentView) {
+                if let page = pdfView.currentPage {
+                    let pageNumber = pdfView.document?.index(for: page) ?? 0
+                    print("Found PDFView, current page: \(pageNumber)")
+                    return pageNumber
+                }
+            }
+        }
+        print("Could not find PDFView")
+        return 0
+    }
+
+    private func setCurrentPage(page: Int) {
+        print("Setting current page to: \(page)")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            if let contentView = self?.panel.contentView {
+                if let pdfView = self?.findPdfView(in: contentView) {
+                    print("Found PDFView for setting page")
+                    if let document = pdfView.document, page < document.pageCount {
+                        if let pageToGo = document.page(at: page) {
+                            pdfView.go(to: pageToGo)
+                            print("Successfully went to page: \(page)")
+                        }
+                    }
+                } else {
+                    print("Could not find PDFView for setting page")
+                }
+            }
+        }
+    }
+    
+    private func findPdfView(in view: NSView) -> PDFView? {
+        if let pdfView = view as? PDFView {
+            return pdfView
+        }
+        for subview in view.subviews {
+            if let pdfView = findPdfView(in: subview) {
+                return pdfView
+            }
+        }
+        return nil
     }
     
     deinit {
