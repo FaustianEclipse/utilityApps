@@ -9,7 +9,6 @@ class PageMemory {
         let key = prefix + path
         defaults.set(page, forKey: key)
         defaults.synchronize()
-        print("Saved page \(page) for: \(path)")
     }
     
     static func load(path: String) -> Int? {
@@ -29,18 +28,46 @@ class PDFPreviewWindow: NSWindow {
         self.filePath = url.path
         self.pdfView = PDFView()
         
-        // Create window
-        let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 800, height: 600)
+        // Load PDF first to get page dimensions
+        let document = PDFDocument(url: url)
+        
+        // Get screen dimensions
+        let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1920, height: 1080)
+        let maxWidth = screenFrame.width * 0.8
+        let maxHeight = screenFrame.height * 0.8
+        
+        // Calculate window size based on PDF page ratio
+        var windowWidth: CGFloat = 800
+        var windowHeight: CGFloat = 600
+        
+        if let document = document, let firstPage = document.page(at: 0) {
+            let pageSize = firstPage.bounds(for: .mediaBox).size
+            let pageRatio = pageSize.width / pageSize.height
+            let screenRatio = maxWidth / maxHeight
+            
+            // Maximize to fill 80% of screen while maintaining ratio
+            if pageRatio > screenRatio {
+                // Page is wider relative to screen - max out width
+                windowWidth = maxWidth
+                windowHeight = windowWidth / pageRatio
+            } else {
+                // Page is taller relative to screen - max out height
+                windowHeight = maxHeight
+                windowWidth = windowHeight * pageRatio
+            }
+        }
+        
+        // Create window centered on screen
         let windowFrame = NSRect(
-            x: screenFrame.midX - 400,
-            y: screenFrame.midY - 300,
-            width: 800,
-            height: 600
+            x: screenFrame.midX - windowWidth / 2,
+            y: screenFrame.midY - windowHeight / 2,
+            width: windowWidth,
+            height: windowHeight
         )
         
         super.init(
             contentRect: windowFrame,
-            styleMask: [.titled, .closable, .resizable, .miniaturizable],
+            styleMask: [.titled, .fullSizeContentView, .resizable],
             backing: .buffered,
             defer: false
         )
@@ -48,16 +75,30 @@ class PDFPreviewWindow: NSWindow {
         self.title = title ?? url.lastPathComponent
         self.isReleasedWhenClosed = false
         self.level = .floating
+        self.titlebarAppearsTransparent = true
+        self.titleVisibility = .hidden
         
-        // Configure PDF view
+        // Remove corner radius for sharp corners
+        if let contentView = self.contentView {
+            contentView.wantsLayer = true
+            contentView.layer?.cornerRadius = 0
+        }
+        
+        // Hide window control buttons
+        self.standardWindowButton(.closeButton)?.isHidden = true
+        self.standardWindowButton(.miniaturizeButton)?.isHidden = true
+        self.standardWindowButton(.zoomButton)?.isHidden = true
+        
+        // Configure PDF view to fill window
         pdfView.frame = self.contentView!.bounds
         pdfView.autoresizingMask = [.width, .height]
         pdfView.autoScales = true
-        pdfView.displayMode = .singlePageContinuous
+        pdfView.displayMode = .singlePage
         pdfView.displayDirection = .vertical
+        pdfView.backgroundColor = NSColor.clear
         
         // Load PDF
-        if let document = PDFDocument(url: url) {
+        if let document = document {
             pdfView.document = document
             
             // Restore last page
@@ -66,7 +107,6 @@ class PDFPreviewWindow: NSWindow {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
                         if let page = document.page(at: savedPage) {
                             self?.pdfView.go(to: page)
-                            print("Restored to page \(savedPage + 1) of \(document.pageCount)")
                         }
                     }
                 }
@@ -79,13 +119,21 @@ class PDFPreviewWindow: NSWindow {
         startMonitoring(url: url)
     }
     
+    override func keyDown(with event: NSEvent) {
+        // Close window on ESC key
+        if event.keyCode == 53 { // ESC key code
+            self.close()
+        } else {
+            super.keyDown(with: event)
+        }
+    }
+    
     override func close() {
         // Save current page before closing
         if let document = pdfView.document,
            let currentPage = pdfView.currentPage {
             let pageIndex = document.index(for: currentPage)
             PageMemory.save(path: filePath, page: pageIndex)
-            print("Closing on page \(pageIndex + 1) of \(document.pageCount)")
         }
         
         // Clean up file monitor
@@ -100,7 +148,6 @@ class PDFPreviewWindow: NSWindow {
         // Open file descriptor
         fileDescriptor = open(path, O_EVTONLY)
         guard fileDescriptor >= 0 else {
-            print("Failed to open file for monitoring")
             return
         }
         
@@ -145,8 +192,6 @@ class PDFPreviewWindow: NSWindow {
                    let page = newDocument.page(at: savedPageIndex) {
                     self.pdfView.go(to: page)
                 }
-                
-                print("File reloaded")
             }
         }
     }
